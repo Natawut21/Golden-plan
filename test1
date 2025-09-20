@@ -1,0 +1,416 @@
+import React, { useEffect, useMemo, useState } from "react";
+
+// --- Utility helpers ---
+const fmt = (n, d=2) => {
+  if (Number.isNaN(Number(n))) return "-";
+  return Number(n).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d });
+};
+const todayKey = () => new Date().toISOString().slice(0,10);
+
+const ls = {
+  get(key, fallback){
+    try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : fallback; } catch { return fallback; }
+  },
+  set(key, val){ try { localStorage.setItem(key, JSON.stringify(val)); } catch {}
+  }
+};
+
+export default function App(){
+  // --- Risk calculator state ---
+  const [balance, setBalance] = useState(ls.get('gp_balance', 100));
+  const [riskPct, setRiskPct] = useState(ls.get('gp_riskPct', 2));
+  const [slPips, setSlPips] = useState(ls.get('gp_slPips', 20));
+  const [pipValuePer1Lot, setPipValuePer1Lot] = useState(ls.get('gp_pip1', 10)); // XAUUSD ≈ $10/pip per 1.00 lot
+  const [minLot, setMinLot] = useState(ls.get('gp_minLot', 0.01));
+  const [lotStep, setLotStep] = useState(ls.get('gp_lotStep', 0.01));
+  const [rr, setRR] = useState(ls.get('gp_rr', 2));
+
+  // --- Risk limits ---
+  const [maxTradesPerDay, setMaxTradesPerDay] = useState(ls.get('gp_maxTrades', 3));
+  const [maxDailyLossPct, setMaxDailyLossPct] = useState(ls.get('gp_maxLossPct', 6));
+
+  useEffect(()=>{ ls.set('gp_balance', balance); },[balance]);
+  useEffect(()=>{ ls.set('gp_riskPct', riskPct); },[riskPct]);
+  useEffect(()=>{ ls.set('gp_slPips', slPips); },[slPips]);
+  useEffect(()=>{ ls.set('gp_pip1', pipValuePer1Lot); },[pipValuePer1Lot]);
+  useEffect(()=>{ ls.set('gp_minLot', minLot); },[minLot]);
+  useEffect(()=>{ ls.set('gp_lotStep', lotStep); },[lotStep]);
+  useEffect(()=>{ ls.set('gp_rr', rr); },[rr]);
+  useEffect(()=>{ ls.set('gp_maxTrades', maxTradesPerDay); },[maxTradesPerDay]);
+  useEffect(()=>{ ls.set('gp_maxLossPct', maxDailyLossPct); },[maxDailyLossPct]);
+
+  const riskAmt = useMemo(()=> (balance * (riskPct/100)), [balance, riskPct]);
+  const rawLots = useMemo(()=> {
+    const denom = slPips * pipValuePer1Lot;
+    if (!denom || denom<=0) return 0;
+    return riskAmt / denom;
+  }, [riskAmt, slPips, pipValuePer1Lot]);
+  const sizedLots = useMemo(()=>{
+    if (rawLots <= 0) return 0;
+    const steps = Math.floor(rawLots / lotStep);
+    const rounded = steps * lotStep;
+    return Math.max(0, rounded);
+  },[rawLots, lotStep]);
+  const tradableLots = useMemo(()=> Math.max(0, sizedLots >= minLot ? sizedLots : 0), [sizedLots, minLot]);
+
+  const tpPips = useMemo(()=> slPips * rr, [slPips, rr]);
+  const maxDailyLossAmt = useMemo(()=> balance * (maxDailyLossPct/100), [balance, maxDailyLossPct]);
+
+  // --- Journal ---
+  const [journal, setJournal] = useState(ls.get('gp_journal', []));
+  useEffect(()=>{ ls.set('gp_journal', journal); },[journal]);
+
+  const todaysTrades = useMemo(()=> journal.filter(j=> j.date.startsWith(todayKey())), [journal]);
+  const todaysPnL = useMemo(()=> todaysTrades.reduce((a,b)=> a + Number(b.pl || 0), 0), [todaysTrades]);
+
+  const addTrade = (t) => setJournal(prev=> [t, ...prev]);
+  const updateTrade = (id, patch) => setJournal(prev => prev.map(x => x.id===id ? {...x, ...patch} : x));
+  const deleteTrade = (id) => setJournal(prev => prev.filter(x => x.id!==id));
+
+  // --- Checklist state ---
+  const [checklist, setChecklist] = useState(ls.get('gp_checklist', {
+    trend: false, zone: false, news: false, slOk: false, rrOk: false, planWritten: false
+  }));
+  useEffect(()=>{ ls.set('gp_checklist', checklist); },[checklist]);
+
+  const clearChecklist = () => setChecklist({trend:false, zone:false, news:false, slOk:false, rrOk:false, planWritten:false});
+
+  // --- Theme ---
+  const [dark, setDark] = useState(ls.get('gp_dark', true));
+  useEffect(()=>{ ls.set('gp_dark', dark); },[dark]);
+
+  // --- Derived warnings ---
+  const tradeSlotsLeft = Math.max(0, maxTradesPerDay - todaysTrades.length);
+  const lossHeadroom = maxDailyLossAmt + Math.min(0, todaysPnL); // if negative PnL, reduces headroom
+  const thisTradeMaxLoss = Math.min(riskAmt, maxDailyLossAmt - Math.abs(Math.min(0, todaysPnL)));
+  const canOpenNewTrade = tradeSlotsLeft > 0 && (todaysPnL > -maxDailyLossAmt);
+
+  return (
+    <div className={(dark?"dark ":"")+"min-h-screen w-full bg-neutral-50 dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 p-4 md:p-8"}>
+      <div className="max-w-6xl mx-auto space-y-6">
+        <header className="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
+          <h1 className="text-2xl md:text-3xl font-bold">🟡 Golden Plan — XAUUSD Personal App</h1>
+          <div className="flex items-center gap-2">
+            <button onClick={()=>setDark(d=>!d)} className="px-3 py-2 rounded-2xl border border-neutral-300 dark:border-neutral-700 shadow-sm">{dark?"☀️ Light":"🌙 Dark"}</button>
+            <button onClick={()=>{ if(confirm('รีเซ็ตข้อมูลทั้งหมด?')){ localStorage.clear(); location.reload(); } }} className="px-3 py-2 rounded-2xl bg-red-600 text-white shadow">รีเซ็ตทั้งหมด</button>
+          </div>
+        </header>
+
+        {/* Risk Calculator */}
+        <section className="grid md:grid-cols-3 gap-4">
+          <div className="md:col-span-2 p-4 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white/70 dark:bg-neutral-950/50 shadow-sm">
+            <h2 className="text-xl font-semibold mb-3">Risk / Position Sizing</h2>
+            <div className="grid sm:grid-cols-2 gap-3">
+              <LabeledNumber label="ทุน (USD)" value={balance} onChange={setBalance} step={10} min={10} />
+              <LabeledNumber label="เสี่ยงต่อไม้ (%)" value={riskPct} onChange={setRiskPct} step={0.5} min={0.25} />
+              <LabeledNumber label="Stop Loss (pips)" value={slPips} onChange={setSlPips} step={1} min={5} />
+              <LabeledNumber label="R:R (เป้า/SL)" value={rr} onChange={setRR} step={0.5} min={1} />
+              <LabeledNumber label="ค่าพิปต่อ 1.00 lot ($/pip)" value={pipValuePer1Lot} onChange={setPipValuePer1Lot} step={0.5} min={5} />
+              <LabeledNumber label="ขั้นต่ำเปิด (lot)" value={minLot} onChange={setMinLot} step={0.01} min={0.01} />
+              <LabeledNumber label="ขั้นบันได lot" value={lotStep} onChange={setLotStep} step={0.01} min={0.01} />
+            </div>
+            <div className="mt-4 grid sm:grid-cols-2 gap-3 text-sm">
+              <Stat label="เงินเสี่ยงต่อไม้" value={`$ ${fmt(riskAmt)}`} />
+              <Stat label="แนะนำ Lot (ปัดลงตาม step)" value={`${fmt(tradableLots, 2)} lot`} />
+              <Stat label="TP เป้า (pips)" value={`${fmt(tpPips, 1)} pips`} />
+              <Stat label="กำไรคาด (ที่ TP)" value={`$ ${fmt(tpPips * pipValuePer1Lot * tradableLots)}`} />
+            </div>
+            <div className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">*สำหรับ XAUUSD โดยทั่วไป 1.00 lot ≈ $10/pip, ดังนั้น 0.01 lot ≈ $0.10/pip</div>
+          </div>
+
+          {/* Daily Guardrails */}
+          <div className="p-4 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white/70 dark:bg-neutral-950/50 shadow-sm">
+            <h3 className="text-lg font-semibold">กฎรายวัน (Guardrails)</h3>
+            <div className="grid gap-2 mt-2">
+              <LabeledNumber label="จำนวนไม้สูงสุด/วัน" value={maxTradesPerDay} onChange={setMaxTradesPerDay} step={1} min={1} />
+              <LabeledNumber label="ขาดทุนสูงสุด/วัน (%)" value={maxDailyLossPct} onChange={setMaxDailyLossPct} step={1} min={2} />
+            </div>
+            <div className="mt-3 grid gap-2 text-sm">
+              <Stat label="ขีดจำกัดขาดทุน/วัน" value={`$ ${fmt(maxDailyLossAmt)}`} />
+              <Stat label="จำนวนไม้ที่เหลือวันนี้" value={`${tradeSlotsLeft} ไม้`} />
+              <Stat label="PnL วันนี้" value={`$ ${fmt(todaysPnL)}`} />
+              <Stat label="Max loss ได้ต่อไม้นี้ (ตามกฎวัน)" value={`$ ${fmt(thisTradeMaxLoss)}`} />
+            </div>
+            <div className="mt-3">
+              {canOpenNewTrade ? (
+                <div className="px-3 py-2 rounded-xl bg-emerald-600 text-white text-sm">✅ ผ่านเงื่อนไข เปิดออเดอร์ได้</div>
+              ) : (
+                <div className="px-3 py-2 rounded-xl bg-red-600 text-white text-sm">⛔ ถึงขีดจำกัดวันนี้ ห้ามเทรดเพิ่ม</div>
+              )}
+            </div>
+          </div>
+        </section>
+
+        {/* Checklist */}
+        <section className="p-4 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white/70 dark:bg-neutral-950/50 shadow-sm">
+          <h2 className="text-xl font-semibold mb-2">Pre-Trade Checklist</h2>
+          <div className="grid sm:grid-cols-2 md:grid-cols-3 gap-2 text-sm">
+            <Checkbox label="ยืนยันแนวโน้ม (EMA50/200 หรือโครงสร้างราคา)" v={checklist.trend} onChange={()=>setChecklist(c=>({...c, trend:!c.trend}))} />
+            <Checkbox label="หาโซนชัดเจน (Support/Resistance/Order Block)" v={checklist.zone} onChange={()=>setChecklist(c=>({...c, zone:!c.zone}))} />
+            <Checkbox label="เช็คข่าวแรง (CPI/FOMC/NFP) ภายใน 2–3 ชม." v={checklist.news} onChange={()=>setChecklist(c=>({...c, news:!c.news}))} />
+            <Checkbox label="SL ≤ 25 pips (สำหรับทุน 100 USD)" v={checklist.slOk} onChange={()=>setChecklist(c=>({...c, slOk:!c.slOk}))} />
+            <Checkbox label="R:R ≥ 1:1.5 (ตั้ง TP ให้คุ้ม)" v={checklist.rrOk} onChange={()=>setChecklist(c=>({...c, rrOk:!c.rrOk}))} />
+            <Checkbox label="แผนเขียนชัด: จุดเข้า/SL/TP ไม่แก้มือ" v={checklist.planWritten} onChange={()=>setChecklist(c=>({...c, planWritten:!c.planWritten}))} />
+          </div>
+          <div className="mt-2 flex gap-2">
+            <button onClick={clearChecklist} className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700">ล้างเช็คลิสต์</button>
+          </div>
+        </section>
+
+        {/* New Trade quick form */}
+        <section className="p-4 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white/70 dark:bg-neutral-950/50 shadow-sm">
+          <h2 className="text-xl font-semibold mb-3">บันทึกออเดอร์ใหม่</h2>
+          <NewTradeForm
+            defaultLots={tradableLots}
+            slPips={slPips}
+            tpPips={tpPips}
+            pipValuePer1Lot={pipValuePer1Lot}
+            guard={{ canOpenNewTrade, tradeSlotsLeft, todaysPnL, maxDailyLossAmt, riskAmt }}
+            onAdd={addTrade}
+          />
+        </section>
+
+        {/* Journal table */}
+        <section className="p-4 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-white/70 dark:bg-neutral-950/50 shadow-sm">
+          <h2 className="text-xl font-semibold mb-3">Trade Journal</h2>
+          <JournalTable rows={journal} onUpdate={updateTrade} onDelete={deleteTrade} />
+          <div className="mt-3 flex gap-2">
+            <button className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700" onClick={()=>exportCSV(journal)}>Export CSV</button>
+            <button className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700" onClick={()=>importCSV(setJournal)}>Import CSV</button>
+          </div>
+        </section>
+
+        <footer className="text-xs text-neutral-500 dark:text-neutral-400">
+          สร้างเพื่อใช้งานส่วนตัว อิงแนวทางบริหารความเสี่ยงทุนเล็ก (100 USD). ไม่มีสัญญาณซื้อขาย เป็นเครื่องมือวินัยเท่านั้น.
+        </footer>
+      </div>
+    </div>
+  );
+}
+
+function LabeledNumber({label, value, onChange, step=1, min}){
+  return (
+    <label className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900">
+      <span className="text-sm">{label}</span>
+      <input type="number" step={step} min={min}
+        value={value}
+        onChange={e=> onChange(Number(e.target.value))}
+        className="w-28 text-right bg-transparent outline-none" />
+    </label>
+  );
+}
+
+function Stat({label, value}){
+  return (
+    <div className="px-3 py-2 rounded-xl bg-neutral-100 dark:bg-neutral-800 border border-neutral-200 dark:border-neutral-700">
+      <div className="text-xs opacity-70">{label}</div>
+      <div className="text-base font-semibold">{value}</div>
+    </div>
+  );
+}
+
+function Checkbox({label, v, onChange}){
+  return (
+    <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 cursor-pointer select-none">
+      <input type="checkbox" checked={v} onChange={onChange} />
+      <span className="text-sm">{label}</span>
+    </label>
+  );
+}
+
+function NewTradeForm({ defaultLots, slPips, tpPips, pipValuePer1Lot, guard, onAdd }){
+  const [dir, setDir] = useState('BUY');
+  const [lots, setLots] = useState(Number(defaultLots||0));
+  const [entry, setEntry] = useState('');
+  const [sl, setSl] = useState('');
+  const [tp, setTp] = useState('');
+
+  useEffect(()=>{ setLots(Number(defaultLots||0)); },[defaultLots]);
+  useEffect(()=>{
+    // auto suggest SL/TP distances if entry provided
+    if(!entry) return;
+    const e = Number(entry);
+    if (!e) return;
+    if (dir==='BUY'){
+      const s = e - slPips * 0.1; // gold often quoted with 0.1 = 1 pip if broker uses 1 digit; keep abstract
+      const t = e + tpPips * 0.1;
+      setSl(prev => prev? prev : s.toFixed(2));
+      setTp(prev => prev? prev : t.toFixed(2));
+    }else{
+      const s = e + slPips * 0.1;
+      const t = e - tpPips * 0.1;
+      setSl(prev => prev? prev : s.toFixed(2));
+      setTp(prev => prev? prev : t.toFixed(2));
+    }
+  },[entry, dir, slPips, tpPips]);
+
+  const onSubmit = (e)=>{
+    e.preventDefault();
+    if (!guard.canOpenNewTrade){
+      alert('วันนี้ถึงขีดจำกัดแล้ว หยุดเทรดเพื่อรักษาพอร์ต');
+      return;
+    }
+    if (!lots || lots <= 0){ alert('ใส่จำนวน lots ที่มากกว่า 0'); return; }
+
+    const now = new Date();
+    const id = `${now.getTime()}_${Math.random().toString(36).slice(2,7)}`;
+    const rec = {
+      id,
+      date: now.toISOString(),
+      symbol: 'XAUUSD',
+      dir,
+      lots: Number(lots),
+      entry: Number(entry)||0,
+      sl: Number(sl)||0,
+      tp: Number(tp)||0,
+      status: 'OPEN',
+      exit: null,
+      pips: 0,
+      pl: 0,
+    };
+    onAdd(rec);
+    // reset light
+    setEntry(''); setSl(''); setTp('');
+  };
+
+  return (
+    <form onSubmit={onSubmit} className="grid md:grid-cols-5 gap-3">
+      <div className="md:col-span-1 flex items-center gap-2">
+        <select className="w-full px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent" value={dir} onChange={e=>setDir(e.target.value)}>
+          <option>BUY</option>
+          <option>SELL</option>
+        </select>
+      </div>
+      <input className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent" placeholder="Lots" type="number" step="0.01" value={lots} onChange={e=>setLots(Number(e.target.value))} />
+      <input className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent" placeholder="Entry" type="number" step="0.01" value={entry} onChange={e=>setEntry(e.target.value)} />
+      <input className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent" placeholder="SL" type="number" step="0.01" value={sl} onChange={e=>setSl(e.target.value)} />
+      <input className="px-3 py-2 rounded-xl border border-neutral-300 dark:border-neutral-700 bg-transparent" placeholder="TP" type="number" step="0.01" value={tp} onChange={e=>setTp(e.target.value)} />
+      <div className="md:col-span-5 flex gap-2">
+        <button className="px-3 py-2 rounded-xl bg-emerald-600 text-white shadow">บันทึกออเดอร์</button>
+        <div className="text-sm opacity-70 self-center">คำแนะนำ lots ปัจจุบัน: <b>{fmt(defaultLots,2)} lot</b> | RR ตั้งเป้า: {fmt(tpPips/(Math.max(1, (slPips))),2)} : 1</div>
+      </div>
+      <div className="md:col-span-5 text-xs text-neutral-500 dark:text-neutral-400">หมายเหตุ: ค่าพิปและทศนิยมของโบรกเกอร์อาจต่างกันเล็กน้อย ใช้เป็นไกด์เพื่อวินัย ไม่ใช่สัญญาณซื้อขาย</div>
+    </form>
+  );
+}
+
+function JournalTable({rows, onUpdate, onDelete}){
+  if (!rows.length) return <div className="text-sm opacity-70">ยังไม่มีบันทึก</div>;
+
+  const closeTrade = (row) => {
+    const exit = prompt('กรอกราคาออก (Exit price):', row.exit ?? '');
+    if (exit===null) return;
+    const ex = Number(exit);
+    if (!ex) return alert('รูปแบบตัวเลขไม่ถูกต้อง');
+
+    // Compute pips & P/L (approx) using pip value for gold per lot ≈ $10/pip
+    const pipValue1Lot = 10;
+    const pipDiff = Math.round(((row.dir==='BUY') ? (ex - row.entry) : (row.entry - ex)) * 10); // 0.1 ≈ 1 pip
+    const pl = (pipDiff * pipValue1Lot * row.lots);
+
+    onUpdate(row.id, { status:'CLOSED', exit: ex, pips: pipDiff, pl });
+  };
+
+  const copyRow = (row) => {
+    const copy = {...row, id: `${Date.now()}_${Math.random().toString(36).slice(2,7)}`, date: new Date().toISOString(), status:'OPEN', exit:null, pips:0, pl:0 };
+    onUpdate(row.id, row); // ensure original intact
+    
+    // Push new row
+    const ev = new CustomEvent('gp_add_trade', { detail: copy });
+    window.dispatchEvent(ev);
+  };
+
+  useEffect(()=>{
+    const handler = (e)=>{
+      // parent will add - noop here
+    };
+    window.addEventListener('gp_add_trade', handler);
+    return ()=> window.removeEventListener('gp_add_trade', handler);
+  },[]);
+
+  const total = rows.reduce((a,b)=> a + Number(b.pl||0), 0);
+
+  return (
+    <div className="overflow-auto">
+      <table className="w-full text-sm border-collapse">
+        <thead>
+          <tr className="bg-neutral-100 dark:bg-neutral-800">
+            <Th>เวลา</Th><Th>สัญลักษณ์</Th><Th>ทิศ</Th><Th>Lots</Th><Th>Entry</Th><Th>SL</Th><Th>TP</Th><Th>สถานะ</Th><Th>Pips</Th><Th>P/L ($)</Th><Th>Actions</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r)=> (
+            <tr key={r.id} className="border-b border-neutral-200 dark:border-neutral-800">
+              <Td>{new Date(r.date).toLocaleString()}</Td>
+              <Td>{r.symbol}</Td>
+              <Td className={r.dir==='BUY'?"text-emerald-500":"text-red-400"}>{r.dir}</Td>
+              <Td className="text-right">{fmt(r.lots,2)}</Td>
+              <Td className="text-right">{fmt(r.entry,2)}</Td>
+              <Td className="text-right">{fmt(r.sl,2)}</Td>
+              <Td className="text-right">{fmt(r.tp,2)}</Td>
+              <Td>{r.status}</Td>
+              <Td className="text-right">{fmt(r.pips,0)}</Td>
+              <Td className={"text-right "+(r.pl>=0?"text-emerald-500":"text-red-400")}>{fmt(r.pl)}</Td>
+              <Td>
+                <div className="flex gap-2">
+                  {r.status==='OPEN' && <button className="px-2 py-1 rounded-lg bg-emerald-600 text-white" onClick={()=>closeTrade(r)}>ปิด</button>}
+                  <button className="px-2 py-1 rounded-lg border border-neutral-300 dark:border-neutral-700" onClick={()=>onDelete(r.id)}>ลบ</button>
+                </div>
+              </Td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr>
+            <Td colSpan={9} className="text-right font-semibold">รวม P/L</Td>
+            <Td className={"text-right font-semibold "+(total>=0?"text-emerald-500":"text-red-400")}>{fmt(total)}</Td>
+            <Td></Td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
+function Th({children}){ return <th className="text-left px-2 py-2">{children}</th>; }
+function Td({children, className="", colSpan}){ return <td colSpan={colSpan} className={"px-2 py-2 "+className}>{children}</td>; }
+
+function exportCSV(rows){
+  const headers = ['date','symbol','dir','lots','entry','sl','tp','status','exit','pips','pl'];
+  const lines = [headers.join(',')].concat(
+    rows.map(r => headers.map(h => r[h]!==undefined ? String(r[h]).replace(/,/g,'') : '').join(','))
+  );
+  const blob = new Blob([lines.join('\n')], {type:'text/csv;charset=utf-8;'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = `golden_plan_journal_${todayKey()}.csv`; a.click();
+  URL.revokeObjectURL(url);
+}
+
+function importCSV(setJournal){
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = '.csv';
+  inp.onchange = (e)=>{
+    const file = e.target.files?.[0]; if(!file) return;
+    const reader = new FileReader();
+    reader.onload = ()=>{
+      try{
+        const text = String(reader.result || '');
+        const [headerLine, ...rows] = text.split(/\r?\n/).filter(Boolean);
+        const headers = headerLine.split(',');
+        const objs = rows.map((line)=>{
+          const cols = line.split(',');
+          const o = {}; headers.forEach((h,i)=>o[h]=cols[i]);
+          // basic normalization
+          o.lots = Number(o.lots||0); o.entry = Number(o.entry||0); o.sl=Number(o.sl||0); o.tp=Number(o.tp||0);
+          o.exit = o.exit? Number(o.exit): null; o.pips = Number(o.pips||0); o.pl = Number(o.pl||0);
+          o.id = `${Date.now()}_${Math.random().toString(36).slice(2,7)}`;
+          return o;
+        });
+        setJournal(prev=> [...objs, ...prev]);
+      }catch(err){ alert('นำเข้าไม่สำเร็จ'); }
+    };
+    reader.readAsText(file);
+  };
+  inp.click();
+}
